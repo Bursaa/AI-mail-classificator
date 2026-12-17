@@ -1,0 +1,110 @@
+name: ai-mail-router
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-router}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-router-secret}
+      POSTGRES_DB: ${POSTGRES_DB:-mail_router}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-router} -d ${POSTGRES_DB:-mail_router}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+    restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama:latest
+    environment:
+      # Model pozostaje w pamięci (domyślnie bez wyładowania), co eliminuje zimny start po bezczynności.
+      OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:--1}
+    volumes:
+      - ollama-models:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      timeout: 10s
+      retries: 60
+      start_period: 10s
+    restart: unless-stopped
+    deploy:
+      # Liczba równoległych instancji LLM (każda ładuje własną kopię modelu do pamięci RAM).
+      # API wykrywa repliki przez DNS Dockera i rozdziela między nie żądania.
+      replicas: ${OLLAMA_INSTANCES:-1}
+      # Wsparcie GPU (opcjonalnie, wymaga NVIDIA Container Toolkit) - odkomentuj:
+      # resources:
+      #   reservations:
+      #     devices:
+      #       - driver: nvidia
+      #         count: all
+      #         capabilities: [gpu]
+
+  # Jednorazowy kontener inicjalizujący: pobiera wagi wybranego modelu LLM.
+  # Kontener API uruchomi się dopiero po poprawnym pobraniu wag.
+  ollama-init:
+    image: ollama/ollama:latest
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        for attempt in 1 2 3 4 5; do
+          ollama pull ${OLLAMA_PULL_FLAGS:-} ${OLLAMA_MODEL:-qwen2.5:3b} && exit 0
+          echo "Próba $${attempt}/5 pobrania modelu nie powiodła się, ponawiam za 3s..."
+          sleep 3
+        done
+        exit 1
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    depends_on:
+      ollama:
+        condition: service_healthy
+    restart: "no"
+
+  mailhog:
+    image: mailhog/mailhog:latest
+    ports:
+      - "${MAILHOG_UI_PORT:-8025}:8025"
+    restart: unless-stopped
+
+  api:
+    build:
+      context: ./api
+      args:
+        PIP_EXTRA_ARGS: ${PIP_EXTRA_ARGS:-}
+    ports:
+      - "${API_PORT:-8000}:8000"
+    environment:
+      API_KEY: ${API_KEY:-dev-api-key-change-me}
+      OLLAMA_URL: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:3b}
+      OLLAMA_TIMEOUT_S: ${OLLAMA_TIMEOUT_S:-180}
+      AGENT_MAX_RETRIES: ${AGENT_MAX_RETRIES:-2}
+      AGENT_REASONING_ENABLED: ${AGENT_REASONING_ENABLED:-true}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-1}
+      QUEUE_MAX_SIZE: ${QUEUE_MAX_SIZE:-1000}
+      SMTP_HOST: mailhog
+      SMTP_PORT: 1025
+      MAIL_FROM: ai-router@example.com
+      DATABASE_URL: postgresql://${POSTGRES_USER:-router}:${POSTGRES_PASSWORD:-router-secret}@postgres:5432/${POSTGRES_DB:-mail_router}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ollama-init:
+        condition: service_completed_successfully
+      mailhog:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  ollama-models:
